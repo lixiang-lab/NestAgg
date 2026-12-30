@@ -11,13 +11,14 @@ Xiang Li, Qiong Chang, Ziyang Yu, Yun Li, Jun Miyazaki<br>
 ## Requirements
 
 - NVIDIA GPU and CUDA Toolkit
-- C++17 compiler and CMake 3.24 or later
+- C++17 compiler and CMake 3.22 or later
 
 ## Build
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
 ## Usage
@@ -34,7 +35,7 @@ The test prints the image size, window size, implementation, operator, axis and 
 
 ## CUDA API
 
-This example computes a 15×31 local mean. Input and output are separate, contiguous `float32` images on the GPU. Windows are clipped at image boundaries.
+This example computes a 15×31 local mean. Input and output are separate, contiguous `float32` images on the GPU. Windows are clipped at image boundaries. The default configuration selects the kernel automatically and uses a sliding sum for widths above 225.
 
 ```cpp
 #include "rectagg/ours.cuh"

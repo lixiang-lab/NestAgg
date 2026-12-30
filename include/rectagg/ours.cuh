@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <stdexcept>
 
 #include "rectagg/image_view.cuh"
 
@@ -16,6 +17,8 @@ struct RectExtents {
     int right;
 
     static RectExtents Centered(int height, int width) {
+        if (height < 1 || width < 1)
+            throw std::invalid_argument("Window dimensions must be positive");
         const int top = (height - 1) / 2;
         const int left = (width - 1) / 2;
         return {top, height - 1 - top, left, width - 1 - left};
@@ -25,12 +28,18 @@ struct RectExtents {
     __host__ __device__ int width() const { return left + right + 1; }
 };
 
-enum class WidthPath { kWarpPrefix, kDirectShuffle };
+// Auto supports wide windows via a clipped sliding sum. Forced warp prefix
+// and direct shuffle are limited to widths of 225 and 32 respectively.
+enum class WidthPath { kWarpPrefix, kDirectShuffle, kAuto };
+// Regions keeps the original per-region schedule. Full, Single and Direct
+// combine the bands into two column responses before exchanging data.
+enum class HaarPath { kAuto, kRegions, kFull, kSingle, kDirect };
 
 struct Config {
     int block_x = 128;
     int rows_per_block = 64;
-    WidthPath width_path = WidthPath::kWarpPrefix;
+    WidthPath width_path = WidthPath::kAuto;
+    HaarPath haar_path = HaarPath::kAuto;
 };
 
 // Device-resident, allocation-free execution entry points. Input and output

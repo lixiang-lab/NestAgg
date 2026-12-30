@@ -1,6 +1,7 @@
 #include "rectagg/ours.cuh"
 
 #include "validate.cuh"
+#include "wide.cuh"
 
 namespace rectagg {
 namespace ours {
@@ -40,6 +41,8 @@ __device__ int clipped_length(int center, int low, int high, int limit) {
     int a = max(0, center + low), b = min(limit - 1, center + high);
     return max(0, b - a + 1);
 }
+
+#include "haar_bands.cuh"
 
 template <int K>
 __global__ void haar_prefix(const float* input, float* out0, float* out1, int rows, int cols,
@@ -146,17 +149,64 @@ __global__ void haar_direct(const float* input, float* out0, float* out1, int ro
     }
 }
 
+struct ReadPixel {
+    const float* p;
+    struct Pixel {
+        float x[1];
+    };
+    __device__ Pixel operator()(int pos) const { return {{p[pos]}}; }
+};
+template <int K>
+__global__ void haar_wide(const float* input, float* a, float* b, int rows, int cols, RegionPack<K> regions,
+                          int strip) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= cols)
+        return;
+    int start = blockIdx.y * strip;
+    double sums[K][1] = {};
+    for (int y = start; y < start + min(strip, rows - start); y++) {
+        double v[2] = {};
+#pragma unroll
+        for (int j = 0; j < K; ++j) {
+            auto r = regions.x[j];
+            int n = wide::slide(sums[j], ReadPixel{input}, x, y, start, rows, cols, r.top, r.bottom, r.left,
+                                r.right);
+            if (n)
+                v[r.output] += r.weight * sums[j][0] / n;
+        }
+        a[y * cols + x] = float(v[0]);
+        b[y * cols + x] = float(v[1]);
+    }
+}
+
 template <int K>
 void launch(const float* input, float* a, float* b, int rows, int cols, const Region (&h)[K], int max_left,
             int max_right, Config c, cudaStream_t stream) {
     if (!input || !a || !b || a == b || input == a || input == b)
         throw std::invalid_argument("Haar requires distinct buffers");
+    const int width = max_left + max_right + 1;
+    if (width > 225 && c.haar_path != HaarPath::kAuto && c.haar_path != HaarPath::kRegions)
+        throw std::invalid_argument("Explicit Haar bands support widths up to 225");
+    if (c.haar_path == HaarPath::kAuto) {
+        c.haar_path = HaarPath::kRegions;
+        if (c.width_path == WidthPath::kAuto && width <= 225) {
+            const bool single =
+                width <= 9 || (width <= 21 && !integrated_device() && (K == 4 || width <= 11));
+            c.haar_path = single ? HaarPath::kSingle : HaarPath::kFull;
+        }
+    }
+    if (c.haar_path != HaarPath::kRegions) {
+        RectExtents window{-h[0].top, h[0].bottom, max_left, max_right};
+        return launch_bands<K / 2>(input, a, b, rows, cols, window, c, stream);
+    }
     RegionPack<K> pack;
     for (int i = 0; i < K; ++i)
         pack.x[i] = h[i];
     int gy = 1 + (rows - 1) / c.rows_per_block;
-    if (c.width_path == WidthPath::kDirectShuffle) {
-        int width = max_left + max_right + 1;
+    if (width > 225) {
+        haar_wide<K><<<dim3(1 + (cols - 1) / c.block_x, gy), c.block_x, 0, stream>>>(input, a, b, rows, cols,
+                                                                                     pack, c.rows_per_block);
+    } else if (c.width_path == WidthPath::kDirectShuffle) {
         int outputs = (c.block_x / 32) * (33 - width);
         haar_direct<K><<<dim3((cols + outputs - 1) / outputs, gy), c.block_x, 0, stream>>>(
             input, a, b, rows, cols, pack, max_left, max_right, c.rows_per_block);

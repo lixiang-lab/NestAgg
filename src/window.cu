@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include "validate.cuh"
+#include "wide.cuh"
 
 namespace rectagg {
 namespace ours {
@@ -170,10 +171,30 @@ void launch_prefix(Loader loader, Writer writer, int rows, int cols, RectExtents
 }
 
 template <int N, class Loader, class Writer>
+__global__ void aggregate_wide(Loader read, Writer write, int rows, int cols, RectExtents w, int strip) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= cols)
+        return;
+    int start = blockIdx.y * strip;
+    double sums[N] = {};
+    for (int y = start; y < start + min(strip, rows - start); y++) {
+        int count = wide::slide(sums, read, x, y, start, rows, cols, -w.top, w.bottom, -w.left, w.right);
+        Values<N> value;
+#pragma unroll
+        for (int k = 0; k < N; k++)
+            value.x[k] = float(sums[k]);
+        write(y * cols + x, value, 1.f / count);
+    }
+}
+
+template <int N, class Loader, class Writer>
 void aggregate(Loader loader, Writer writer, int rows, int cols, RectExtents w, Config config,
                cudaStream_t stream) {
     const int gy = 1 + (rows - 1) / config.rows_per_block;
-    if (config.width_path == WidthPath::kDirectShuffle) {
+    if (w.width() > 225) {
+        aggregate_wide<N><<<dim3(1 + (cols - 1) / config.block_x, gy), config.block_x, 0, stream>>>(
+            loader, writer, rows, cols, w, config.rows_per_block);
+    } else if (config.width_path == WidthPath::kDirectShuffle) {
         const int outputs = (config.block_x / 32) * (33 - w.width());
         aggregate_direct<N><<<dim3((cols + outputs - 1) / outputs, gy), config.block_x, 0, stream>>>(
             loader, writer, rows, cols, w, config.rows_per_block);
@@ -327,7 +348,17 @@ template <int N> void moment(ConstImageViewF32 p, ImageViewF32 q, RectExtents w,
     if (!p.data || !q.data || p.data == q.data || p.rows != q.rows || p.cols != q.cols || p.channels != 1 ||
         q.channels != 1)
         throw std::invalid_argument("Invalid scalar images");
+    if (c.width_path == WidthPath::kAuto && (w.width() <= 9 || (w.width() <= 15 && !integrated_device())))
+        c.width_path = WidthPath::kDirectShuffle;
     aggregate<N>(Moment<N>{p.data}, WriteMoment<N>{q.data}, p.rows, p.cols, w, c, s);
+}
+// Narrow windows avoid the prefix scan and its extra input segment.
+// A wider direct sum loses too many output columns per warp.
+void choose_guided_path(Config& c, RectExtents w) {
+    if (c.width_path == WidthPath::kAuto && w.width() <= 225) {
+        bool direct = w.width() <= 9 || (w.width() <= 11 && !integrated_device());
+        c.width_path = direct ? WidthPath::kDirectShuffle : WidthPath::kWarpPrefix;
+    }
 }
 void validate_guides(const float* p, const float* g, float* q, float eps) {
     if (!p || !g || !q || q == p || q == g || !std::isfinite(eps) || eps <= 0)
@@ -344,14 +375,13 @@ OursPlan::OursPlan(int rows, int cols) : rows_(rows), cols_(cols), work_(nullptr
     dimensions(rows, cols);
     checked(cudaMalloc(&work_, size_t(rows) * cols * 4 * sizeof(float)));
 }
-OursPlan::~OursPlan() {
-    cudaFree(work_);
-}
+OursPlan::~OursPlan() { cudaFree(work_); }
 void OursPlan::guided_gray(const float* p, const float* g, float* q, RectExtents w, float eps, Config c,
                            cudaStream_t s) {
     validate(rows_, cols_, w, c);
     validate_guides(p, g, q, eps);
     float *a = work_, *b = a + size_t(rows_) * cols_;
+    choose_guided_path(c, w);
     aggregate<4>(GrayStage1Loader{p, g}, GrayStage1Writer{a, b, eps}, rows_, cols_, w, c, s);
     aggregate<2>(GrayStage2Loader{a, b}, GrayStage2Writer{g, q}, rows_, cols_, w, c, s);
 }
@@ -361,6 +391,7 @@ void OursPlan::guided_color(const float* p, const float* g, float* q, RectExtent
     validate_guides(p, g, q, eps);
     size_t n = size_t(rows_) * cols_;
     float *x = work_, *y = x + n, *z = y + n, *b = z + n;
+    choose_guided_path(c, w);
     aggregate<13>(ColorStage1Loader{p, g}, ColorStage1Writer{x, y, z, b, eps}, rows_, cols_, w, c, s);
     aggregate<4>(ColorStage2Loader{x, y, z, b}, ColorStage2Writer{g, q}, rows_, cols_, w, c, s);
 }
@@ -369,6 +400,8 @@ void OursPlan::iterated_guided(const float* p, const float* guide, float* q, Rec
     validate_guides(p, guide, q, eps);
     if (steps < 1)
         throw std::invalid_argument("Invalid iteration count");
+    validate(rows_, cols_, w, c);
+    choose_guided_path(c, w);
     for (int i = 0; i < steps; ++i) {
         float* target = (i + 1 == steps) ? q : work_ + (2 + (i & 1)) * size_t(rows_) * cols_;
         guided_gray(p, guide, target, w, eps, c, s);

@@ -69,8 +69,8 @@ struct Cpu {
     }
 };
 
-void run(int h, int w, int kh, int kw) {
-    auto r = RectExtents::Centered(kh, kw);
+void run(int h, int w, int kh, int kw, bool asymmetric = false) {
+    auto r = asymmetric ? RectExtents{1, kh - 2, 2, kw - 3} : RectExtents::Centered(kh, kw);
     Cpu cpu{h, w, r};
     int n = h * w;
     std::mt19937 rng(121);
@@ -109,11 +109,19 @@ void run(int h, int w, int kh, int kw) {
     for (int i = 1; i < 4; i++)
         gold[4] = cpu.guided(a, gold[4], 1);
     OursPlan plan(h, w);
-    for (auto path : {WidthPath::kDirectShuffle, WidthPath::kWarpPrefix}) {
+    for (Config cfg : {Config{64, 8, WidthPath::kDirectShuffle}, Config{64, 8, WidthPath::kWarpPrefix},
+                       Config{}, Config{64, 8, WidthPath::kAuto, HaarPath::kFull},
+                       Config{64, 8, WidthPath::kAuto, HaarPath::kSingle},
+                       Config{64, 8, WidthPath::kAuto, HaarPath::kDirect}}) {
+        auto path = cfg.width_path;
+        if (kw > 225 && (cfg.haar_path != HaarPath::kAuto || path != WidthPath::kAuto))
+            continue;
+        if ((cfg.haar_path == HaarPath::kSingle || cfg.haar_path == HaarPath::kDirect) && kw > 32)
+            continue;
         if (path == WidthPath::kDirectShuffle && kw > 32)
             continue;
-        Config cfg{64, 8, path};
-        for (int op = 0; op < (kw >= 3 && kh >= 3 ? 7 : 5); op++) {
+
+        for (int op = cfg.haar_path == HaarPath::kAuto ? 0 : 5; op < (kw >= 3 && kh >= 3 ? 7 : 5); op++) {
             check(cudaMemset(q, 0xff, 2 * n * 4));
             switch (op) {
             case 0:
@@ -149,7 +157,13 @@ void run(int h, int w, int kh, int kw) {
                     error = std::max(error, diff);
                 }
                 std::printf("%d,%d,%d,%d,%s,%d,%d,%.10g\n", w, h, kw, kh,
-                            path == WidthPath::kWarpPrefix ? "prefix" : "direct", op, axis, error);
+                            path == WidthPath::kWarpPrefix       ? "prefix"
+                            : path == WidthPath::kDirectShuffle  ? "direct"
+                            : cfg.haar_path == HaarPath::kAuto   ? "auto"
+                            : cfg.haar_path == HaarPath::kFull   ? "full"
+                            : cfg.haar_path == HaarPath::kSingle ? "single"
+                                                                 : "bands",
+                            op, axis, error);
                 if (error > 1e-4)
                     throw std::runtime_error("FP64 difference exceeds 1e-4");
             }
@@ -159,7 +173,14 @@ void run(int h, int w, int kh, int kw) {
 }
 int main() {
     std::puts("width,height,kw,kh,path,op,axis,error");
+    try {
+        RectExtents::Centered(3, 0);
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
     run(1, 1, 1, 1);
+    run(11, 31, 2, 2);
+    run(7, 211, 5, 193);
     run(2, 3, 5, 7);
     run(13, 33, 3, 3);
     run(19, 63, 4, 6);
@@ -169,4 +190,10 @@ int main() {
     run(15, 131, 3, 65);
     run(17, 37, 101, 101);
     run(9, 40, 7, 225);
+    run(65, 129, 15, 35);
+    run(67, 131, 15, 11);
+    run(17, 67, 9, 11, true);
+    run(13, 259, 7, 226);
+    run(67, 31, 15, 301, true);
+    run(11, 29, 301, 451);
 }
